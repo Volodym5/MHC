@@ -1,3 +1,6 @@
+# ── Local helper scripts (keep out of the repo) ──────────────────────────────
+/push.bat
+
 # ── Build output ─────────────────────────────────────────────────────────────
 /MHC.exe
 /build/
