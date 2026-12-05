@@ -170,8 +170,14 @@ void TextField::EnsureCaretVisible() {
 
 void TextField::ResetBlink() { blink_ = 0.0f; }
 
+bool TextField::CaretOn() const {
+    return focused_ && std::fmod(blink_, 1.06f) < 0.56f;
+}
+
 bool TextField::Animating() const {
-    return !hover_.Settled() || !focus_.Settled() || focused_ || dragging_;
+    // Focus itself is not an animation: the caret blinks on the calm idle
+    // clock, so a focused path field must not pin the loop at full rate.
+    return !hover_.Settled() || !focus_.Settled() || dragging_;
 }
 
 void TextField::SetText(const std::wstring& s) {
@@ -640,9 +646,11 @@ void Dropdown::Open() {
 }
 
 bool Dropdown::Animating() const {
+    // An open menu is static once its spring has settled. Leaving open_ out
+    // here keeps a menu left open from running the full-rate frame path.
     return !hover_.Settled() || !openAnim_.Settled() || !itemHover_.Settled() ||
            !pendingHover_.Settled() || !prevHover_.Settled() || !nextHover_.Settled() ||
-           !swap_.Settled() || !stepFlash_.Settled() || !openSpring_.Settled() || open_;
+           !swap_.Settled() || !stepFlash_.Settled() || !openSpring_.Settled();
 }
 
 RectF Dropdown::PanelRect(const UiContext& ctx) const {

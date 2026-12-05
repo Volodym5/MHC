@@ -189,12 +189,14 @@ private:
     void LayoutModal();
     void EnsureBackbuffer(int w, int h);
     void EnsureBackground(int w, int h);
+    void EnsureStill(int w, int h);
     void Render(HDC target);
     int  StepForStage(const std::wstring& s) const;
 
     void PaintBackground(HDC dc);
     void PaintTitleBar(Graphics& g, float a);
     void PaintStatus(Graphics& g, float a);
+    void PaintSignal(Graphics& g, float a);
     void PaintForm(Graphics& g, const UiContext& ctx);
     void PaintRevealWireframes(Graphics& g, float rv);
     void PaintFormLabel(Graphics& g, const RectF& r, const wchar_t* index,
@@ -420,6 +422,19 @@ private:
     HBITMAP bgBmp_ = nullptr;
     int bgW_ = 0, bgH_ = 0;
 
+    // A still copy of the last full frame. While only the instrument's trace
+    // and meter are moving, the chrome is restored from this instead of being
+    // re-rendered: text shaping and the panel gradients are the expensive part
+    // of a frame, and they cannot change while the app is at rest.
+    HDC stillDC_ = nullptr;
+    HBITMAP stillBmp_ = nullptr;
+    int stillW_ = 0, stillH_ = 0;
+    bool stillValid_ = false;
+    bool wasRealAnim_ = false;
+    bool fullFrame_ = true;
+    bool folderDirty_ = false;
+    bool caretWasOn_ = false;
+
     std::chrono::steady_clock::time_point lastTick_{};
     // True while something other than the always-on idle wave is moving. The
     // loop uses it to choose the vblank-locked 144 Hz path or the calm timer.
@@ -496,6 +511,7 @@ bool App::Create() {
     folder_.SetPathMode(true);
     folder_.onChange = [this] {
         folderValid_ = FolderIsValid();
+        folderDirty_ = true;
         pickerWarmReady_ = false;
         pickerWarmError_ = false;
         pickerWarmEntries_.clear();
@@ -568,9 +584,16 @@ int App::Run() {
         return (int)fallback.wParam;
     }
 
+    // The idle wave is deliberately slow, so it does not need 144 updates a
+    // second. 30 fps keeps it fluid while halving the paint work compared with
+    // the old 50 fps idle tick; real motion still takes the vblank-locked path.
+    // When the window is not active there is nothing on screen that changes
+    // except scheduled UI (toast linger, build retries), so the clock relaxes
+    // to 10 Hz and the process sleeps instead of waking 50 times a second.
     LARGE_INTEGER due;
-    due.QuadPart = -200000LL;  // 20 ms idle tick; the flush paces real motion.
-    SetWaitableTimer(timer, &due, 20, nullptr, nullptr, FALSE);
+    due.QuadPart = -330000LL;
+    DWORD idleMs = 33;
+    SetWaitableTimer(timer, &due, idleMs, nullptr, nullptr, FALSE);
     lastTick_ = std::chrono::steady_clock::now();
 
     MSG msg{};
@@ -579,7 +602,17 @@ int App::Run() {
     bool pendingPaint = false;
 
     while (!quit) {
-        if (anim) {
+        const DWORD wantIdleMs = active_ ? 33 : 100;
+        if (wantIdleMs != idleMs) {
+            idleMs = wantIdleMs;
+            due.QuadPart = -(LONGLONG)idleMs * 10000LL;
+            SetWaitableTimer(timer, &due, idleMs, nullptr, nullptr, FALSE);
+        }
+
+        // Full-rate motion is worth the vblank pipeline only while the window
+        // is actually being watched; a background toast slide or state morph
+        // runs on the calm timer instead.
+        if (anim && active_) {
             DwmFlush();
         } else {
             DWORD wait = MsgWaitForMultipleObjectsEx(1, &timer, INFINITE, QS_ALLINPUT,
@@ -760,6 +793,29 @@ void App::EnsureBackground(int w, int h) {
     SelectObject(bgDC_, bgBmp_);
 
     PaintBackground(bgDC_);
+}
+
+void App::EnsureStill(int w, int h) {
+    if (stillBmp_ && stillW_ == w && stillH_ == h) return;
+    if (stillBmp_) { DeleteObject(stillBmp_); stillBmp_ = nullptr; }
+    if (stillDC_) { DeleteDC(stillDC_); stillDC_ = nullptr; }
+    stillValid_ = false;
+
+    HDC screen = GetDC(hwnd_);
+    stillDC_ = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    stillBmp_ = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(hwnd_, screen);
+    stillW_ = w;
+    stillH_ = h;
+    if (stillBmp_) SelectObject(stillDC_, stillBmp_);
 }
 
 // ── frame ────────────────────────────────────────────────────────────────────
@@ -961,6 +1017,12 @@ bool App::Tick(float dt) {
                 pickerT_ = 0.0f;
                 pickerClosing_ = false;
                 pickerOpen_ = false;
+                // The listing is only needed while the sheet is up. Reopening
+                // is served by the small recent-folder cache, so dropping this
+                // copy releases the enumerated names instead of keeping them
+                // resident for the rest of the session.
+                pickerEntries_.clear();
+                pickerEntries_.shrink_to_fit();
             }
         } else {
             pickerT_ = std::min(1.0f, pickerT_ + dt / kPickerOpenDur);
@@ -989,21 +1051,108 @@ bool App::Tick(float dt) {
                 !modalAnim_.Settled() || !modalReveal_.Settled() ||
                 !modalPrimaryHover_.Settled() ||
                 !modalCloseHover_.Settled() || modalDelay_ >= 0.0f ||
-                pickerOpen_ ||
+                (pickerOpen_ && (pickerClosing_ || pickerT_ < 1.0f)) ||
+                std::fabs(pickerScrollTarget_ - pickerScroll_) > 0.05f ||
+                pickerScrollDrag_ ||
                 !pickerCloseHover_.Settled() || !pickerUpHover_.Settled() ||
                 !pickerUseHover_.Settled() || !pickerCancelHover_.Settled() ||
                 !stateAnim_.Settled() || !lineAnim_.Settled() || kick_ > 0.0f;
     // "Real" motion gets the vblank-locked full-rate path.
     realAnim_ = anim;
-    // The instrument still breathes while the window is in use; that idle
-    // wave alone must not drive the full-rate path.
-    if (active_ && !IsIconic(hwnd_)) anim = true;
+
+    // The folder spinner and the always-on idle wave only need the calm clock.
+    // They still repaint, they just do not wake the compositor 144 times a
+    // second. Keeping them out of realAnim_ is what stops an open picker from
+    // pinning the process at full rate after it has finished loading.
+    if (pickerLoading_) anim = true;
+    const bool pickerResting =
+        pickerOpen_ && !pickerClosing_ && pickerT_ >= 1.0f && !pickerLoading_;
+    // An open build menu is opaque enough that the wave behind it can rest too.
+    const bool menuResting = version_.IsOpen() && !versionsLoading_;
+    // The instrument keeps breathing while the window is in use. Behind the
+    // picker's scrim it is effectively frozen, so a resting picker draws only
+    // when the pointer or a key actually asks for a new frame.
+    if (active_ && !IsIconic(hwnd_) && !pickerResting && !menuResting) anim = true;
+    // The build list's loading dots still pulse while the menu is open.
+    if (version_.IsOpen() && versionsLoading_) anim = true;
+
+    // Settle the last sub-pixel of a motion with one full frame, so the still
+    // cache is not frozen a hair before the animation actually ended.
+    if (wasRealAnim_ && !realAnim_) fullFrame_ = true;
+    wasRealAnim_ = realAnim_;
     return anim;
 }
 
 void App::Render(HDC target) {
     EnsureBackbuffer((int)width_, (int)height_);
     EnsureBackground((int)width_, (int)height_);
+    EnsureStill((int)width_, (int)height_);
+
+    // At rest only the trace and the meter shimmer move. Restore that slice of
+    // the last full frame and redraw just the signal, instead of reshaping all
+    // of the text and panel chrome on every idle tick.
+    const bool stillFrame =
+        stillValid_ && !realAnim_ && !fullFrame_ && !intro_ && detected_ &&
+        !running_ && !version_.IsOpen() &&
+        !pickerOpen_ && !modalOpen_ && modalDelay_ < 0.0f;
+    if (stillFrame && stillDC_) {
+        const float s = scale_;
+        int sx = (int)std::floor(waveRect_.X - 12.0f * s);
+        int sy = (int)std::floor(waveRect_.Y - 12.0f * s);
+        int ex = (int)std::ceil(waveRect_.GetRight() + 12.0f * s);
+        int ey = (int)std::ceil(meterRect_.GetBottom() + 12.0f * s);
+        sx = std::max(0, sx);
+        sy = std::max(0, sy);
+        ex = std::min((int)width_, ex);
+        ey = std::min((int)height_, ey);
+        if (ex > sx && ey > sy) {
+            BitBlt(memDC_, sx, sy, ex - sx, ey - sy, stillDC_, sx, sy, SRCCOPY);
+            Graphics g(memDC_);
+            gfx::SetSmooth(g);
+            GraphicsState st = g.Save();
+            g.SetClip(RectF((float)sx, (float)sy, (float)(ex - sx), (float)(ey - sy)),
+                      CombineModeIntersect);
+            PaintSignal(g, 1.0f);
+            g.Restore(st);
+
+            // A focused path field still blinks its caret and accepts edits, so
+            // repaint just that field when the caret toggles or input changed.
+            // One field is cheap; repainting the whole form for a caret is not.
+            bool needField = false;
+            if (folder_.Focused()) {
+                const bool caretOn = folder_.CaretOn();
+                needField = folderDirty_ || caretOn != caretWasOn_ ||
+                            (GetKeyState(VK_LBUTTON) & 0x8000) != 0;
+                caretWasOn_ = caretOn;
+            } else {
+                caretWasOn_ = false;
+            }
+            folderDirty_ = false;
+            if (needField) {
+                int fx = (int)std::floor(folderRect_.X - 4.0f * s);
+                int fy = (int)std::floor(folderRect_.Y - 4.0f * s);
+                int fex = (int)std::ceil(folderRect_.GetRight() + 4.0f * s);
+                int fey = (int)std::ceil(folderRect_.GetBottom() + 4.0f * s);
+                fx = std::max(0, fx);
+                fy = std::max(0, fy);
+                fex = std::min((int)width_, fex);
+                fey = std::min((int)height_, fey);
+                if (fex > fx && fey > fy) {
+                    BitBlt(memDC_, fx, fy, fex - fx, fey - fy, stillDC_, fx, fy, SRCCOPY);
+                    GraphicsState fs = g.Save();
+                    g.SetClip(RectF((float)fx, (float)fy, (float)(fex - fx),
+                                    (float)(fey - fy)),
+                              CombineModeIntersect);
+                    UiContext fctx = MakeContext(0.0f);
+                    fctx.alpha = 1.0f;
+                    folder_.Paint(g, fctx);
+                    g.Restore(fs);
+                }
+            }
+        }
+        BitBlt(target, 0, 0, (int)width_, (int)height_, memDC_, 0, 0, SRCCOPY);
+        return;
+    }
 
     // A single static gradient canvas: blit it, then paint the interface on top.
     if (bgDC_)
@@ -1063,6 +1212,11 @@ void App::Render(HDC target) {
     PaintPicker(g);
     PaintModal(g);
 
+    if (stillBmp_ && stillDC_) {
+        BitBlt(stillDC_, 0, 0, (int)width_, (int)height_, memDC_, 0, 0, SRCCOPY);
+        stillValid_ = true;
+    }
+    fullFrame_ = false;
     BitBlt(target, 0, 0, (int)width_, (int)height_, memDC_, 0, 0, SRCCOPY);
 }
 
@@ -1416,6 +1570,215 @@ gfx::Color App::StateColor() const {
     return gfx::T.text;
 }
 
+void App::PaintSignal(Graphics& g, float a) {
+    if (a <= 0.002f) return;
+    const float s = scale_;
+    auto A = [&](gfx::Color c, float mul = 1.0f) {
+        return gfx::Alpha(c, (int)std::lround(c.a * a * mul));
+    };
+
+    const bool scanning = !detected_;
+    const bool success = stage_ == Stage::Success;
+    const bool failed = stage_ == Stage::Error;
+    const bool hasReading = running_ || success || failed;
+    const bool showHead = running_ || success;
+    const float frac = hasReading ? gfx::Clamp01(progressShown_.value / 100.0f) : 0.0f;
+    const float act = running_ ? 1.0f : gfx::Clamp01(runHover_.value);
+
+    const gfx::Color cIdle = gfx::Lerp(gfx::T.textFaint, gfx::T.accent, act * 0.8f);
+    const gfx::Color cScan = gfx::T.textFaint;
+    const gfx::Color cRun  = gfx::T.accent;
+    const gfx::Color cOk   = gfx::T.success;
+    const gfx::Color cFail = gfx::T.danger;
+    const gfx::Color modes[5] = {cIdle, cScan, cRun, cOk, cFail};
+    float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+    for (int i = 0; i < 5; ++i) {
+        cr += modes[i].r * waveW_[i];
+        cg += modes[i].g * waveW_[i];
+        cb += modes[i].b * waveW_[i];
+    }
+    const gfx::Color wc = gfx::C((int)std::lround(cr), (int)std::lround(cg),
+                                 (int)std::lround(cb));
+
+    // ── waveform ────────────────────────────────────────────────────────────
+    const RectF wr = waveRect_;
+    const float cy = wr.Y + wr.Height * 0.5f;
+    Pen guidePen(gfx::G(A(gfx::Alpha(gfx::T.border, 22))), 1.0f * s);
+    g.DrawLine(&guidePen, wr.X, wr.Y + wr.Height * 0.25f, wr.GetRight(),
+               wr.Y + wr.Height * 0.25f);
+    g.DrawLine(&guidePen, wr.X, wr.Y + wr.Height * 0.75f, wr.GetRight(),
+               wr.Y + wr.Height * 0.75f);
+    gfx::FillRound(g, RectF(wr.X, cy, wr.Width, 1.0f * s), 0.5f * s,
+                   A(gfx::Alpha(gfx::T.border, 90)));
+
+    Pen scalePen(gfx::G(A(gfx::Alpha(gfx::T.border, 105))), 1.0f * s);
+    for (int i = 0; i <= 8; i++) {
+        float x = wr.X + wr.Width * (float)i / 8.0f;
+        float h = (i % 2 == 0) ? 4.0f * s : 2.5f * s;
+        g.DrawLine(&scalePen, x, wr.GetBottom() - h, x, wr.GetBottom());
+    }
+
+    // Height, wavelength and speed all ride the same weights, so a mode
+    // change grows/shrinks the trace and bends its period instead of jumping
+    // to a different amplitude and spatial frequency in one frame.
+    const float ampBase =
+        waveW_[0] * (6.8f + act * 5.0f) +
+        waveW_[1] * 6.6f +
+        waveW_[2] * (13.0f + 4.0f * std::sin(t_ * 2.1f)) +
+        waveW_[3] * 3.6f +
+        waveW_[4] * 10.5f;
+    const float amp = (ampBase + kick_ * 7.0f) * s;
+
+    const float a1 = waveW_[0] * 0.58f + waveW_[1] * 0.60f + waveW_[2] * 0.58f +
+                     waveW_[3] * 0.62f + waveW_[4] * 0.72f;
+    const float a2 = waveW_[0] * 0.28f + waveW_[1] * 0.25f + waveW_[2] * 0.27f +
+                     waveW_[3] * 0.25f + waveW_[4] * 0.30f;
+    const float a3 = waveW_[0] * 0.14f + waveW_[1] * 0.15f + waveW_[2] * 0.15f +
+                     waveW_[3] * 0.13f + waveW_[4] * 0.20f;
+    const float k1 = waveW_[0] * 0.024f + waveW_[1] * 0.048f + waveW_[2] * 0.042f +
+                     waveW_[3] * 0.030f + waveW_[4] * 0.040f;
+    const float k2 = waveW_[0] * 0.050f + waveW_[1] * 0.096f + waveW_[2] * 0.084f +
+                     waveW_[3] * 0.060f + waveW_[4] * 0.100f;
+    const float k3 = waveW_[0] * 0.088f + waveW_[1] * 0.150f + waveW_[2] * 0.150f +
+                     waveW_[3] * 0.100f + waveW_[4] * 0.170f;
+
+    // A soft limiter: peaks are rounded instead of clipped flat, so a busy
+    // packet riding a high-amplitude mode still reads as a wave.
+    auto softClip = [](float v) -> float {
+        const float mag = std::fabs(v);
+        if (mag <= 0.85f) return v;
+        const float lim = 0.85f + 0.15f * std::tanh((mag - 0.85f) / 0.15f);
+        return v < 0.0f ? -lim : lim;
+    };
+
+    auto sampleY = [&](float nx) -> float {
+        const float x = nx * wr.Width;
+        float v = a1 * std::sin(x * k1 - wavePh1_) +
+                  a2 * std::sin(x * k2 - wavePh2_) +
+                  a3 * std::sin(x * k3 - wavePh3_);
+        // Slow swell along the length so the trace thickens and thins instead
+        // of reading as one uniform sine.
+        v *= 0.86f + 0.14f * std::sin(nx * 5.0f - t_ * 0.35f);
+        // A soft energy packet travels the trace, lifting the crests it passes.
+        // It is a smooth gaussian, so it adds life without adding jagged noise.
+        const float pc = 0.5f + 0.34f * std::sin(t_ * 0.30f);
+        const float u = (nx - pc) / 0.18f;
+        v *= 1.0f + 0.22f * std::exp(-u * u);
+        return cy + softClip(v) * amp;
+    };
+
+    // Two-pixel sampling is plenty for a smooth trace at this size; the old
+    // 1.5 px grid built ~100 more points per frame for no visible gain.
+    int count = 2 + (int)(wr.Width / std::max(1.0f, 2.0f * s));
+    count = std::min(count, 512);
+    std::vector<PointF> pts;
+    pts.reserve(count);
+    for (int i = 0; i < count; i++)
+        pts.emplace_back(wr.X + wr.Width * (float)i / (float)(count - 1),
+                         sampleY((float)i / (float)(count - 1)));
+
+    float fillFrac = showHead ? frac : 1.0f;
+    if (hasReading || act > 0.01f) {
+        const float baseY = wr.GetBottom() - 5.0f * s;
+        GraphicsPath fill;
+        fill.StartFigure();
+        fill.AddLine(PointF(wr.X, baseY), pts[0]);
+        fill.AddLines(pts.data(), count);
+        fill.AddLine(pts[count - 1], PointF(wr.GetRight(), baseY));
+        fill.AddLine(PointF(wr.GetRight(), baseY), PointF(wr.X, baseY));
+        fill.CloseFigure();
+        GraphicsState ws = g.Save();
+        g.SetClip(RectF(wr.X, wr.Y - 2.0f * s, wr.Width * fillFrac, wr.Height + 4.0f * s),
+                  CombineModeIntersect);
+        // Vertical falloff instead of a flat wash: the signal reads as a
+        // luminous volume under the line rather than a painted block.
+        LinearGradientBrush fb(RectF(wr.X, wr.Y, wr.Width, wr.Height),
+                               gfx::G(A(gfx::Alpha(wc, 54))),
+                               gfx::G(A(gfx::Alpha(wc, 3))),
+                               LinearGradientModeVertical);
+        g.FillPath(&fb, &fill);
+        g.Restore(ws);
+    }
+
+    Pen ghost(gfx::G(A(gfx::Alpha(wc, 70))), 1.2f * s);
+    ghost.SetLineJoin(LineJoinRound);
+    g.DrawLines(&ghost, pts.data(), count);
+
+    if (showHead) {
+        GraphicsState ws = g.Save();
+        g.SetClip(RectF(wr.X, wr.Y - 2.0f * s, wr.Width * frac, wr.Height + 4.0f * s),
+                  CombineModeIntersect);
+        Pen glow(gfx::G(A(gfx::Alpha(wc, 24))), 4.2f * s);
+        glow.SetLineJoin(LineJoinRound);
+        g.DrawLines(&glow, pts.data(), count);
+        Pen live(gfx::G(A(gfx::Alpha(wc, 235))), 1.6f * s);
+        live.SetLineJoin(LineJoinRound);
+        g.DrawLines(&live, pts.data(), count);
+        g.Restore(ws);
+    } else {
+        Pen glow(gfx::G(A(gfx::Alpha(wc, 16))), 3.8f * s);
+        glow.SetLineJoin(LineJoinRound);
+        g.DrawLines(&glow, pts.data(), count);
+        Pen live(gfx::G(A(gfx::Alpha(wc, failed ? 225.0f : 175.0f))), 1.5f * s);
+        live.SetLineJoin(LineJoinRound);
+        g.DrawLines(&live, pts.data(), count);
+    }
+
+    if (showHead) {
+        float px = wr.X + wr.Width * std::max(0.004f, std::min(0.996f, frac));
+        float py = sampleY(std::max(0.004f, std::min(0.996f, frac)));
+        SolidBrush halo(gfx::G(A(gfx::Alpha(wc, 34))));
+        g.FillEllipse(&halo, px - 6.5f * s, py - 6.5f * s, 13.0f * s, 13.0f * s);
+        SolidBrush core(gfx::G(A(gfx::Alpha(wc, 245))));
+        g.FillEllipse(&core, px - 2.0f * s, py - 2.0f * s, 4.0f * s, 4.0f * s);
+    }
+
+    if (scanning) {
+        // A slow radar sweep across the trace makes the search legible as
+        // motion rather than just another idle waveform.
+        float nx = 0.5f + 0.5f * std::sin(t_ * 0.55f);
+        float px = wr.X + wr.Width * nx;
+        Pen beam(gfx::G(A(gfx::Alpha(wc, 34))), 1.0f * s);
+        g.DrawLine(&beam, px, wr.Y + 4.0f * s, px, wr.GetBottom() - 4.0f * s);
+        float py = sampleY(nx);
+        SolidBrush halo(gfx::G(A(gfx::Alpha(wc, 28))));
+        g.FillEllipse(&halo, px - 4.5f * s, py - 4.5f * s, 9.0f * s, 9.0f * s);
+        SolidBrush core(gfx::G(A(gfx::Alpha(wc, 175))));
+        g.FillEllipse(&core, px - 1.5f * s, py - 1.5f * s, 3.0f * s, 3.0f * s);
+    }
+
+    // ── segmented scale ─────────────────────────────────────────────────────
+    const int N = 64;
+    const float gap = 3.0f * s;
+    const float tw = (meterRect_.Width - gap * (N - 1)) / (float)N;
+    int filled = (int)std::lround(gfx::Clamp01(progressShown_.value / 100.0f) * N);
+    if (success) filled = N;
+    if (!hasReading) filled = 0;
+
+    for (int i = 0; i < N; i++) {
+        float h = (i % 8 == 7) ? meterRect_.Height : meterRect_.Height - 2.5f * s;
+        RectF seg(meterRect_.X + i * (tw + gap), meterRect_.GetBottom() - h, tw, h);
+        gfx::Color c;
+        int alpha;
+        if (i < filled) {
+            c = wc;
+            alpha = (running_ && i == filled - 1)
+                        ? (int)(200 + 55 * (0.5f + 0.5f * std::sin(t_ * 6.0f)))
+                        : 235;
+        } else {
+            c = gfx::T.border;
+            float shimmer = 0.5f + 0.5f * std::sin(t_ * 2.2f - i * 0.38f);
+            alpha = 74 + (int)(34.0f * shimmer);
+            if (i % 8 == 7) alpha += 16;
+        }
+        // Square corners on a 7x8 px segment are indistinguishable from a 1 px
+        // radius, and skipping the per-segment rounded path removes 64 path
+        // constructions from every animated frame.
+        SolidBrush b(gfx::G(A(gfx::Alpha(c, alpha))));
+        g.FillRectangle(&b, seg);
+    }
+}
+
 void App::PaintStatus(Graphics& g, float a) {
     if (a <= 0.002f) return;
     const float s = scale_;
@@ -1519,177 +1882,7 @@ void App::PaintStatus(Graphics& g, float a) {
                   StringAlignmentFar, StringAlignmentCenter);
     }
 
-    // ── waveform ────────────────────────────────────────────────────────────
-    const RectF wr = waveRect_;
-    const float cy = wr.Y + wr.Height * 0.5f;
-    Pen guidePen(gfx::G(A(gfx::Alpha(gfx::T.border, 22))), 1.0f * s);
-    g.DrawLine(&guidePen, wr.X, wr.Y + wr.Height * 0.25f, wr.GetRight(),
-               wr.Y + wr.Height * 0.25f);
-    g.DrawLine(&guidePen, wr.X, wr.Y + wr.Height * 0.75f, wr.GetRight(),
-               wr.Y + wr.Height * 0.75f);
-    gfx::FillRound(g, RectF(wr.X, cy, wr.Width, 1.0f * s), 0.5f * s,
-                   A(gfx::Alpha(gfx::T.border, 90)));
-
-    Pen scalePen(gfx::G(A(gfx::Alpha(gfx::T.border, 105))), 1.0f * s);
-    for (int i = 0; i <= 8; i++) {
-        float x = wr.X + wr.Width * (float)i / 8.0f;
-        float h = (i % 2 == 0) ? 4.0f * s : 2.5f * s;
-        g.DrawLine(&scalePen, x, wr.GetBottom() - h, x, wr.GetBottom());
-    }
-
-    // Height, wavelength and speed all ride the same weights, so a mode
-    // change grows/shrinks the trace and bends its period instead of jumping
-    // to a different amplitude and spatial frequency in one frame.
-    const float ampBase =
-        waveW_[0] * (6.8f + act * 5.0f) +
-        waveW_[1] * 6.6f +
-        waveW_[2] * (13.0f + 4.0f * std::sin(t_ * 2.1f)) +
-        waveW_[3] * 3.6f +
-        waveW_[4] * 10.5f;
-    const float amp = (ampBase + kick_ * 7.0f) * s;
-
-    const float a1 = waveW_[0] * 0.58f + waveW_[1] * 0.60f + waveW_[2] * 0.58f +
-                     waveW_[3] * 0.62f + waveW_[4] * 0.72f;
-    const float a2 = waveW_[0] * 0.28f + waveW_[1] * 0.25f + waveW_[2] * 0.27f +
-                     waveW_[3] * 0.25f + waveW_[4] * 0.30f;
-    const float a3 = waveW_[0] * 0.14f + waveW_[1] * 0.15f + waveW_[2] * 0.15f +
-                     waveW_[3] * 0.13f + waveW_[4] * 0.20f;
-    const float k1 = waveW_[0] * 0.024f + waveW_[1] * 0.048f + waveW_[2] * 0.042f +
-                     waveW_[3] * 0.030f + waveW_[4] * 0.040f;
-    const float k2 = waveW_[0] * 0.050f + waveW_[1] * 0.096f + waveW_[2] * 0.084f +
-                     waveW_[3] * 0.060f + waveW_[4] * 0.100f;
-    const float k3 = waveW_[0] * 0.088f + waveW_[1] * 0.150f + waveW_[2] * 0.150f +
-                     waveW_[3] * 0.100f + waveW_[4] * 0.170f;
-
-    // A soft limiter: peaks are rounded instead of clipped flat, so a busy
-    // packet riding a high-amplitude mode still reads as a wave.
-    auto softClip = [](float v) -> float {
-        const float mag = std::fabs(v);
-        if (mag <= 0.85f) return v;
-        const float lim = 0.85f + 0.15f * std::tanh((mag - 0.85f) / 0.15f);
-        return v < 0.0f ? -lim : lim;
-    };
-
-    auto sampleY = [&](float nx) -> float {
-        const float x = nx * wr.Width;
-        float v = a1 * std::sin(x * k1 - wavePh1_) +
-                  a2 * std::sin(x * k2 - wavePh2_) +
-                  a3 * std::sin(x * k3 - wavePh3_);
-        // Slow swell along the length so the trace thickens and thins instead
-        // of reading as one uniform sine.
-        v *= 0.86f + 0.14f * std::sin(nx * 5.0f - t_ * 0.35f);
-        // A soft energy packet travels the trace, lifting the crests it passes.
-        // It is a smooth gaussian, so it adds life without adding jagged noise.
-        const float pc = 0.5f + 0.34f * std::sin(t_ * 0.30f);
-        const float u = (nx - pc) / 0.18f;
-        v *= 1.0f + 0.22f * std::exp(-u * u);
-        return cy + softClip(v) * amp;
-    };
-
-    int count = 2 + (int)(wr.Width / std::max(1.0f, 1.5f * s));
-    count = std::min(count, 512);
-    std::vector<PointF> pts;
-    pts.reserve(count);
-    for (int i = 0; i < count; i++)
-        pts.emplace_back(wr.X + wr.Width * (float)i / (float)(count - 1),
-                         sampleY((float)i / (float)(count - 1)));
-
-    float fillFrac = showHead ? frac : 1.0f;
-    if (hasReading || act > 0.01f) {
-        const float baseY = wr.GetBottom() - 5.0f * s;
-        GraphicsPath fill;
-        fill.StartFigure();
-        fill.AddLine(PointF(wr.X, baseY), pts[0]);
-        fill.AddLines(pts.data(), count);
-        fill.AddLine(pts[count - 1], PointF(wr.GetRight(), baseY));
-        fill.AddLine(PointF(wr.GetRight(), baseY), PointF(wr.X, baseY));
-        fill.CloseFigure();
-        GraphicsState ws = g.Save();
-        g.SetClip(RectF(wr.X, wr.Y - 2.0f * s, wr.Width * fillFrac, wr.Height + 4.0f * s),
-                  CombineModeIntersect);
-        // Vertical falloff instead of a flat wash: the signal reads as a
-        // luminous volume under the line rather than a painted block.
-        LinearGradientBrush fb(RectF(wr.X, wr.Y, wr.Width, wr.Height),
-                               gfx::G(A(gfx::Alpha(wc, 54))),
-                               gfx::G(A(gfx::Alpha(wc, 3))),
-                               LinearGradientModeVertical);
-        g.FillPath(&fb, &fill);
-        g.Restore(ws);
-    }
-
-    Pen ghost(gfx::G(A(gfx::Alpha(wc, 70))), 1.2f * s);
-    ghost.SetLineJoin(LineJoinRound);
-    g.DrawLines(&ghost, pts.data(), count);
-
-    if (showHead) {
-        GraphicsState ws = g.Save();
-        g.SetClip(RectF(wr.X, wr.Y - 2.0f * s, wr.Width * frac, wr.Height + 4.0f * s),
-                  CombineModeIntersect);
-        Pen glow(gfx::G(A(gfx::Alpha(wc, 24))), 4.2f * s);
-        glow.SetLineJoin(LineJoinRound);
-        g.DrawLines(&glow, pts.data(), count);
-        Pen live(gfx::G(A(gfx::Alpha(wc, 235))), 1.6f * s);
-        live.SetLineJoin(LineJoinRound);
-        g.DrawLines(&live, pts.data(), count);
-        g.Restore(ws);
-    } else {
-        Pen glow(gfx::G(A(gfx::Alpha(wc, 16))), 3.8f * s);
-        glow.SetLineJoin(LineJoinRound);
-        g.DrawLines(&glow, pts.data(), count);
-        Pen live(gfx::G(A(gfx::Alpha(wc, failed ? 225.0f : 175.0f))), 1.5f * s);
-        live.SetLineJoin(LineJoinRound);
-        g.DrawLines(&live, pts.data(), count);
-    }
-
-    if (showHead) {
-        float px = wr.X + wr.Width * std::max(0.004f, std::min(0.996f, frac));
-        float py = sampleY(std::max(0.004f, std::min(0.996f, frac)));
-        SolidBrush halo(gfx::G(A(gfx::Alpha(wc, 34))));
-        g.FillEllipse(&halo, px - 6.5f * s, py - 6.5f * s, 13.0f * s, 13.0f * s);
-        SolidBrush core(gfx::G(A(gfx::Alpha(wc, 245))));
-        g.FillEllipse(&core, px - 2.0f * s, py - 2.0f * s, 4.0f * s, 4.0f * s);
-    }
-
-    if (scanning) {
-        // A slow radar sweep across the trace makes the search legible as
-        // motion rather than just another idle waveform.
-        float nx = 0.5f + 0.5f * std::sin(t_ * 0.55f);
-        float px = wr.X + wr.Width * nx;
-        Pen beam(gfx::G(A(gfx::Alpha(wc, 34))), 1.0f * s);
-        g.DrawLine(&beam, px, wr.Y + 4.0f * s, px, wr.GetBottom() - 4.0f * s);
-        float py = sampleY(nx);
-        SolidBrush halo(gfx::G(A(gfx::Alpha(wc, 28))));
-        g.FillEllipse(&halo, px - 4.5f * s, py - 4.5f * s, 9.0f * s, 9.0f * s);
-        SolidBrush core(gfx::G(A(gfx::Alpha(wc, 175))));
-        g.FillEllipse(&core, px - 1.5f * s, py - 1.5f * s, 3.0f * s, 3.0f * s);
-    }
-
-    // ── segmented scale ─────────────────────────────────────────────────────
-    const int N = 64;
-    const float gap = 3.0f * s;
-    const float tw = (meterRect_.Width - gap * (N - 1)) / (float)N;
-    int filled = (int)std::lround(gfx::Clamp01(progressShown_.value / 100.0f) * N);
-    if (success) filled = N;
-    if (!hasReading) filled = 0;
-
-    for (int i = 0; i < N; i++) {
-        float h = (i % 8 == 7) ? meterRect_.Height : meterRect_.Height - 2.5f * s;
-        RectF seg(meterRect_.X + i * (tw + gap), meterRect_.GetBottom() - h, tw, h);
-        gfx::Color c;
-        int alpha;
-        if (i < filled) {
-            c = wc;
-            alpha = (running_ && i == filled - 1)
-                        ? (int)(200 + 55 * (0.5f + 0.5f * std::sin(t_ * 6.0f)))
-                        : 235;
-        } else {
-            c = gfx::T.border;
-            float shimmer = 0.5f + 0.5f * std::sin(t_ * 2.2f - i * 0.38f);
-            alpha = 74 + (int)(34.0f * shimmer);
-            if (i % 8 == 7) alpha += 16;
-        }
-        gfx::FillRound(g, seg, 1.0f * s, A(gfx::Alpha(c, alpha)));
-    }
+    PaintSignal(g, a);
 
     g.Restore(panelState);
 }
@@ -3316,6 +3509,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (folder_.HandleMessage(msg, wp, lp, ctx)) {
             focusIndex_ = 0;
             keyboardFocus_ = false;
+            folderDirty_ = true;
             return 0;
         }
 
@@ -3376,6 +3570,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         if (folder_.HandleMessage(msg, wp, lp, MakeContext(0.016f))) {
+            folderDirty_ = true;
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -3409,6 +3604,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (version_.IsOpen()) return 0;
         if (folder_.HandleMessage(msg, wp, lp, MakeContext(0.016f))) {
+            folderDirty_ = true;
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -3488,6 +3684,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (folder_.HandleMessage(msg, wp, lp, ctx)) {
+            folderDirty_ = true;
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -3536,6 +3733,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (version_.IsOpen()) return 0;
         if (folder_.HandleMessage(msg, wp, lp, MakeContext(0.016f))) {
+            folderDirty_ = true;
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -3591,11 +3789,12 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (p && !p->empty() && folder_.Text().empty()) folder_.SetText(*p);
         folderValid_ = FolderIsValid();
         {
-            // The intro pre-reads the folder the picker will open on, so the
-            // first unfold already has its rows.
-            std::wstring warmPath = Trim(folder_.Text());
-            if (warmPath.empty()) warmPath = GetEnvW(L"USERPROFILE");
+            // Only pre-read a folder we actually detected. Warming an arbitrary
+            // home directory walked thousands of entries the picker might never
+            // open; the on-demand load now does that work (and is cancellable)
+            // if the user really browses there.
             std::error_code ec;
+            std::wstring warmPath = Trim(folder_.Text());
             if (!warmPath.empty() && fs::is_directory(warmPath, ec) && !ec)
                 WarmPicker(fs::path(warmPath));
             else

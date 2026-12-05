@@ -39,6 +39,7 @@ public:
     void SetPathState(PathState s);
     void Focus(bool f);
     bool Focused() const { return focused_; }
+    bool CaretOn() const;
     bool Animating() const;
 
     std::function<void()> onChange;
