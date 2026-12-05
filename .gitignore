@@ -1,0 +1,50 @@
+# ── Build output ─────────────────────────────────────────────────────────────
+/MHC.exe
+/build/
+/out/
+/bin/
+/obj/
+
+# CMake generated files (when configured in-source)
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/CTestTestfile.cmake
+/Makefile
+/DartConfiguration.tcl
+
+# Object / compiler intermediates
+*.obj
+*.o
+*.res
+*.res.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.idb
+*.map
+
+# Visual Studio
+/.vs/
+*.user
+*.suo
+*.sln
+*.vcxproj
+*.vcxproj.*
+/Debug/
+/Release/
+/x64/
+/Win32/
+
+# Local scratch, captures, logs
+*.tmp
+*.log
+*.dmp
+*.bmp
+/screenshots/
+
+# OS junk
+Thumbs.db
+desktop.ini
+.DS_Store
