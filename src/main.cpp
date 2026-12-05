@@ -196,7 +196,9 @@ private:
     void PaintBackground(HDC dc);
     void PaintTitleBar(Graphics& g, float a);
     void PaintStatus(Graphics& g, float a);
-    void PaintSignal(Graphics& g, float a);
+    void PaintSignalGuide(Graphics& g, float a);
+    void PaintSignalTrace(Graphics& g, float a);
+    void PaintSignalLayer(Graphics& g, float a);
     void PaintForm(Graphics& g, const UiContext& ctx);
     void PaintRevealWireframes(Graphics& g, float rv);
     void PaintFormLabel(Graphics& g, const RectF& r, const wchar_t* index,
@@ -1112,7 +1114,7 @@ void App::Render(HDC target) {
             GraphicsState st = g.Save();
             g.SetClip(RectF((float)sx, (float)sy, (float)(ex - sx), (float)(ey - sy)),
                       CombineModeIntersect);
-            PaintSignal(g, 1.0f);
+            PaintSignalTrace(g, 1.0f);
             g.Restore(st);
 
             // A focused path field still blinks its caret and accepts edits, so
@@ -1168,10 +1170,20 @@ void App::Render(HDC target) {
     const float rv = IntroReveal();
     if (intro_) PaintIntro(g);
 
+    const float statusA = Ease(0.08f, 0.55f);
+    // The trace can only be deferred past the still-frame capture when the
+    // entrance has settled and no overlay or menu covers the signal panel.
+    const bool canDeferSignal =
+        !intro_ && statusA >= 0.999f && !version_.IsOpen() && !pickerOpen_ &&
+        !modalOpen_ && modalDelay_ < 0.0f;
+    bool deferSignal = false;
+
     if (!intro_) {
         PaintTitleBar(g, Ease(0.0f, 0.40f));
-        PaintStatus(g, Ease(0.08f, 0.55f));
+        PaintStatus(g, statusA);
         PaintForm(g, ctx);
+        if (!canDeferSignal) PaintSignalLayer(g, statusA);
+        deferSignal = canDeferSignal;
     } else if (rv > 0.0f) {
         // The seal opens into the menu: a rounded aperture grows out of the
         // intro mark until it owns the whole window, with the title, signal
@@ -1194,8 +1206,9 @@ void App::Render(HDC target) {
         GraphicsState gs = g.Save();
         g.SetClip(&ap, CombineModeIntersect);
         PaintTitleBar(g, Ease(0.0f, 0.40f));
-        PaintStatus(g, Ease(0.08f, 0.55f));
+        PaintStatus(g, statusA);
         PaintForm(g, ctx);
+        PaintSignalLayer(g, statusA);
         g.Restore(gs);
         PaintRevealWireframes(g, rv);
         if (er < 0.998f) {
@@ -1212,9 +1225,18 @@ void App::Render(HDC target) {
     PaintPicker(g);
     PaintModal(g);
 
-    if (stillBmp_ && stillDC_) {
+    // Capture the chrome *without* the animated trace, then draw the trace on
+    // top. The still cache feeds the idle fast path, so it must not include the
+    // previous waveform -- otherwise restoring it and drawing a new trace would
+    // leave both traces visible at once.
+    if (deferSignal && stillBmp_ && stillDC_) {
         BitBlt(stillDC_, 0, 0, (int)width_, (int)height_, memDC_, 0, 0, SRCCOPY);
         stillValid_ = true;
+        PaintSignalLayer(g, 1.0f);
+    } else {
+        // With an overlay or the entrance still moving there is no clean still
+        // frame to cache; the next settled frame will capture one.
+        stillValid_ = false;
     }
     fullFrame_ = false;
     BitBlt(target, 0, 0, (int)width_, (int)height_, memDC_, 0, 0, SRCCOPY);
@@ -1570,7 +1592,38 @@ gfx::Color App::StateColor() const {
     return gfx::T.text;
 }
 
-void App::PaintSignal(Graphics& g, float a) {
+// Static part of the signal: the guide rails, the centreline and the scale
+// ticks. These never move, so they live in the still cache and are overlaid by
+// the animated trace.
+void App::PaintSignalGuide(Graphics& g, float a) {
+    if (a <= 0.002f) return;
+    const float s = scale_;
+    auto A = [&](gfx::Color c, float mul = 1.0f) {
+        return gfx::Alpha(c, (int)std::lround(c.a * a * mul));
+    };
+
+    const RectF wr = waveRect_;
+    const float cy = wr.Y + wr.Height * 0.5f;
+    Pen guidePen(gfx::G(A(gfx::Alpha(gfx::T.border, 22))), 1.0f * s);
+    g.DrawLine(&guidePen, wr.X, wr.Y + wr.Height * 0.25f, wr.GetRight(),
+               wr.Y + wr.Height * 0.25f);
+    g.DrawLine(&guidePen, wr.X, wr.Y + wr.Height * 0.75f, wr.GetRight(),
+               wr.Y + wr.Height * 0.75f);
+    gfx::FillRound(g, RectF(wr.X, cy, wr.Width, 1.0f * s), 0.5f * s,
+                   A(gfx::Alpha(gfx::T.border, 90)));
+
+    Pen scalePen(gfx::G(A(gfx::Alpha(gfx::T.border, 105))), 1.0f * s);
+    for (int i = 0; i <= 8; i++) {
+        float x = wr.X + wr.Width * (float)i / 8.0f;
+        float h = (i % 2 == 0) ? 4.0f * s : 2.5f * s;
+        g.DrawLine(&scalePen, x, wr.GetBottom() - h, x, wr.GetBottom());
+    }
+}
+
+// Animated part of the signal: the travelling trace, its fill and the meter.
+// This is the only thing redrawn on a still frame, so the cached chrome can be
+// reused without the previous trace remaining underneath it.
+void App::PaintSignalTrace(Graphics& g, float a) {
     if (a <= 0.002f) return;
     const float s = scale_;
     auto A = [&](gfx::Color c, float mul = 1.0f) {
@@ -1600,23 +1653,8 @@ void App::PaintSignal(Graphics& g, float a) {
     const gfx::Color wc = gfx::C((int)std::lround(cr), (int)std::lround(cg),
                                  (int)std::lround(cb));
 
-    // ── waveform ────────────────────────────────────────────────────────────
     const RectF wr = waveRect_;
     const float cy = wr.Y + wr.Height * 0.5f;
-    Pen guidePen(gfx::G(A(gfx::Alpha(gfx::T.border, 22))), 1.0f * s);
-    g.DrawLine(&guidePen, wr.X, wr.Y + wr.Height * 0.25f, wr.GetRight(),
-               wr.Y + wr.Height * 0.25f);
-    g.DrawLine(&guidePen, wr.X, wr.Y + wr.Height * 0.75f, wr.GetRight(),
-               wr.Y + wr.Height * 0.75f);
-    gfx::FillRound(g, RectF(wr.X, cy, wr.Width, 1.0f * s), 0.5f * s,
-                   A(gfx::Alpha(gfx::T.border, 90)));
-
-    Pen scalePen(gfx::G(A(gfx::Alpha(gfx::T.border, 105))), 1.0f * s);
-    for (int i = 0; i <= 8; i++) {
-        float x = wr.X + wr.Width * (float)i / 8.0f;
-        float h = (i % 2 == 0) ? 4.0f * s : 2.5f * s;
-        g.DrawLine(&scalePen, x, wr.GetBottom() - h, x, wr.GetBottom());
-    }
 
     // Height, wavelength and speed all ride the same weights, so a mode
     // change grows/shrinks the trace and bends its period instead of jumping
@@ -1779,6 +1817,16 @@ void App::PaintSignal(Graphics& g, float a) {
     }
 }
 
+// Draws the trace under the same entrance transform the status panel uses, so
+// a separately painted layer lines up exactly with its body.
+void App::PaintSignalLayer(Graphics& g, float a) {
+    if (a <= 0.002f) return;
+    GraphicsState st = g.Save();
+    g.TranslateTransform(0.0f, (1.0f - a) * 8.0f * scale_);
+    PaintSignalTrace(g, a);
+    g.Restore(st);
+}
+
 void App::PaintStatus(Graphics& g, float a) {
     if (a <= 0.002f) return;
     const float s = scale_;
@@ -1882,7 +1930,7 @@ void App::PaintStatus(Graphics& g, float a) {
                   StringAlignmentFar, StringAlignmentCenter);
     }
 
-    PaintSignal(g, a);
+    PaintSignalGuide(g, a);
 
     g.Restore(panelState);
 }

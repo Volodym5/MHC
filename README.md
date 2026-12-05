@@ -1,128 +1,144 @@
-# Mega Hack Patcher (native C++)
+# MHC — Mega Hack Patcher
 
-A native Win32 port of `mega.py`. No Qt, no ImGui, no third-party libraries.
+MHC is a native Windows desktop application for installing and updating the
+**Mega Hack** Geode mod in **Geometry Dash**. It ships as a single self-contained
+executable with a hand-drawn interface: no installer, no bundled runtime, and no
+third-party UI framework.
+
+Everything is written directly against Win32 and GDI+: the window, the controls,
+the animations, the folder browser and the notifications are all custom-drawn.
 
 ## What it does
 
-- Automatically finds the Geometry Dash install (Steam libraries first, then a
-  bounded drive scan, then the folder containing the executable).
-- Fetches the available Geode versions from the Mega Hack API.
-- Downloads the selected version, applies the four DLL byte patches, rewrites
-  `mod.json`, verifies the output archive, and writes the license file. If the
-  chosen folder is the game root or `geode`, the archive is still written to
-  `geode/mods`. A build that does not match every signature is still installed,
-  and the result toast shows an amber `PATCHED · UNVERIFIED` warning instead of
-  the green verified state.
-- Compact custom-drawn graphite UI (GDI+): a live patch-signal instrument with
-  a state word, waveform, numeric reading and segmented scale, plus a
-  breadcrumb path field with a clear validity rim, a version stepper with
-  inline arrows and a build count, and one icon-led **Install Mega Hack**
-  action. The canvas behind it is a clean, static graphite gradient with a
-  hairline silhouette — no ambient pattern or animation, so the controls stay
-  the only thing moving.
-  The build menu also carries a keyboard
-  cursor: arrow keys, Home /
-  End and PageUp / PageDown move a visible focus row, the list scrolls with
-  soft edge masks, and the field pulses while the build list is fetched.
-  If that fetch fails, the field becomes **Retry build list**, the status line
-  reads "Build list offline — retrying", and the install action becomes
-  **Retry builds**; the app keeps retrying in the background (3 s, 6 s, then
-  every 12 s) without freezing the animation. Preflight notices such as a
-  missing folder or an empty build list never leave the instrument in FAULT.
-  Spring motion, focus underlines, and a result notification. Results arrive as
-  a compact toast docked to the top-right: a verdict rail, a closed seal ring
-  whose glyph says the outcome at a glance (check when verified, exclamation
-  when the patch landed but signatures did not fully match, cross when blocked),
-  a short state label and title, and a single action. It slides in from the edge
-  without dimming or blocking the window, retires on its own after a few seconds
-  (a hairline at its bottom edge shows the time left), pauses while the pointer
-  is on it, and folds away on close.
-- Folder selection is an in-app browser, not the shell dialog: the panel
-  resolves in place over a dimmed backdrop from the **Browse** button and
-  dismisses with the same quick dissolve on confirm or cancel. Folders and drives are
-  enumerated on a worker thread and stale results are discarded, so huge,
-  network or removable locations never stall hover, scrolling or typing. Only
-  the visible rows are painted and the header count is read in constant time,
-  so a 3000-folder directory scrolls as cheaply as a small one. The header
-  counts the folders or drives in view, and each row carries a quiet enter
-  chevron. Click a folder to highlight it, click it again (or double-click) to
-  enter it; the scroll thumb can be dragged. Arrow keys / Home / End /
-  PageUp / PageDown / Enter / Backspace / Esc and the wheel all work, typing a
-  name jumps to the first matching folder (repeating a letter cycles through
-  matches). A folder that exists but cannot be read says "Can't open this
-  folder" instead of pretending it is empty, and **Use folder** stays disabled
-  there. The folder the app opens on is indexed once during the startup intro,
-  so the first **Browse** opens with its rows already in place, and a small
-  recent-folder cache makes revisits paint in the same frame instead of
-  starting another read. Only one folder level is ever enumerated, on a worker
-  thread; a navigation that is superseded is cancelled, so rapid clicks never
-  pile up parallel walks. The sheet slides up into place over 200 ms while the
-  backdrop dims: the plate is opaque almost at once and then simply travels, so
-  the motion stays continuous through the whole entrance instead of easing to a
-  standstill, and two layers of legible text never overlap. While anything is
-  moving, each frame is built just behind the display's refresh instead of being
-  woken by a timer that drifts against it, so the entrance advances at the
-  panel's own rate rather than slipping a refresh at a time, and the travel is
-  sub-pixel instead of snapped to whole pixels, which removes the stepping that
-  slow movement otherwise shows on a fast display. The sheet's text is drawn
-  with one antialiasing mode for the whole entrance -- grayscale grid-fit, which
-  keeps ClearType's exact advance widths -- so nothing re-fits or changes size
-  when the sheet settles. It closes by rising away on a shorter clock. Input is
-  never gated on the animation -- a row clicked on the first frame registers --
-  and a click on **Browse** while the sheet is leaving catches it and reopens
-  it. A folder dragged onto the window becomes the target; dropping a file uses
-  its folder.
-- Launch opens on a short boot screen inside the same window: a brass dial with
-  sixty ticks, a sweeping progress arc and a live head, a hairline reticle, the
-  wordmark assembling letter by letter. A segmented scale with a live head
-  carries the percentage instead of a loading bar, with no checklist copy,
-  stage labels or progress captions. The boot runs on a fixed, predicted clock
-  (about one second) rather than waiting for discovery, the build fetch or the
-  folder index; anything still in flight keeps resolving behind the menu, which
-  is already interactive. At the scheduled handoff the dial opens as a rounded
-  brass aperture that grows into the menu.
-  Inside it, each element is first drawn as a glowing rounded outline whose
-  bright head traces the perimeter; the outline then dissolves as the real
-  surface, label and content fade into place, so the line becomes the element.
-  The outlines lead the form controls in a top-to-bottom stagger, and the
-  loader lettering lifts and clears before the menu copy appears so the two
-  never double-expose. Input is held until the menu is mostly revealed, so
-  early clicks cannot hit invisible controls.
+- Finds the Geometry Dash install automatically — Steam library folders first,
+  then a bounded drive scan, then the directory containing the game executable.
+  A folder can also be chosen manually or dropped onto the window.
+- Fetches the available Geode builds from the Mega Hack service.
+- Downloads the selected build, applies the DLL byte patches, rewrites
+  `mod.json`, verifies the resulting archive, and writes the license file.
+- Installs to the game's Geode `mods` directory, even when the chosen folder is
+  the game root or the `geode` folder itself.
+- Reports the result with a non-blocking notification: **PATCHED · VERIFIED**
+  when every signature matched, **PATCHED · UNVERIFIED** when the build is still
+  installable but one or more signatures did not match, or a blocked state with
+  the reason.
 
-Intentionally left out: auto-updater, settings, themes, source viewer.
+The final artifact is written as `<output folder>\absolllute.hackmega.geode`.
+The license is written to `%LOCALAPPDATA%\absolllute.megahack\license`.
+
+## Interface
+
+The whole app lives in one compact 800×500 window with a graphite, ivory and
+brass palette.
+
+- **Boot screen.** A brass dial with a live progress arc and a wordmark that
+  assembles letter by letter. The boot runs on a fixed clock, so it never waits
+  on discovery, the build list or the folder index. At handoff the dial opens
+  into the menu as a rounded aperture, and the controls arrive inside it.
+- **Patch signal.** The instrument at the top shows the current state word, a
+  short stage line, a live waveform and a segmented scale. Height, wavelength
+  and speed morph between states (idle, scanning, patching, success, error)
+  instead of switching abruptly.
+- **Form.** A path field with a breadcrumb display and a validity rim, a version
+  stepper with inline arrows and a build count, and one icon-led action button.
+- **Folder browser.** A custom in-app browser instead of the shell dialog.
+  Folders are enumerated on a worker thread, stale navigations are cancelled,
+  only visible rows are painted, and the current folder is indexed during the
+  intro so the first open is instant. It supports the mouse, wheel, arrow keys,
+  Home/End, PageUp/PageDown, Enter, Backspace, Esc and type-ahead, plus a
+  draggable scroll thumb and a recent-folder cache.
+- **Notifications.** Results slide in at the top right without dimming or
+  blocking the window. They retire on their own after a few seconds, pause while
+  the pointer is over them, and fold away on close.
+
+## Design
+
+- **Native only.** Win32 window, GDI+ drawing, WinHTTP networking. No Qt,
+  ImGui, Electron, web view or other UI toolkit.
+- **Self-contained.** The build statically links the C++ runtime, so the app is
+  a single `.exe` with no redistributable to install.
+- **Responsive.** Network work, archive work and folder enumeration run off the
+  UI thread; the interface stays interactive while they finish.
+- **Display-aware.** The manifest opts into per-monitor DPI v2, and the layout
+  scales from the window's DPI.
+- **Calm at rest.** Motion is paced by the desktop refresh through `DwmFlush`.
+  When the window is idle or unfocused the frame clock relaxes, and a still-frame
+  cache avoids re-shaping text and gradients that cannot have changed.
 
 ## Build
 
-- **MSVC:** run `build.bat` (static CRT, produces `MHC.exe`).
-- **MinGW:** run `build_mingw.bat`.
-- **CMake:** `cmake -S . -B build && cmake --build build --config Release`
+### Requirements
+
+- Windows 10 or later (x64).
+- One of:
+  - Visual Studio 2019 or 2022 with **Desktop development with C++**.
+  - MinGW-w64 with `g++` on `PATH`.
+  - CMake 3.16+ with a compatible toolchain.
+
+### MSVC
+
+```bat
+build.bat
+```
+
+Uses the static CRT and produces `MHC.exe` in the repository root.
+
+### MinGW
+
+```bat
+build_mingw.bat
+```
+
+Produces a statically linked `MHC.exe` in the repository root.
+
+### CMake
+
+```bat
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+```
+
+The target is `MHC`; the output executable is `MHC.exe`.
 
 ## Runtime
 
-Only Windows system DLLs are used (WinHTTP, bcrypt, comctl32, shell32, ole32,
-uxtheme, GDI+, dwmapi). There is nothing to install.
+Only Windows system components are used: WinHTTP, bcrypt, comctl32, shell32,
+ole32, uxtheme, GDI+ and dwmapi. There is nothing to install and no external
+files are required next to the executable.
 
-## Notes
+## Project layout
 
-- The frame clock uses a high-resolution waitable timer paced with `DwmFlush`,
-  so motion tracks the desktop refresh rate instead of a coarse 15 ms timer.
-  When the window is inactive and nothing is moving it falls back to a slow
-  clock and restores the fast one on the first input, so the idle app stops
-  waking the CPU every 7 ms.
-- Rapid clicks are treated as fresh presses, including the double-click
-  messages Windows substitutes for fast repeated clicks.
-- A dropped folder or file is resolved on the UI thread only once, at drop
-  time; the rest of the path handling stays unchanged.
-- The folder browser uses `FindFirstFileExW` with `FIND_FIRST_EX_LARGE_FETCH`
-  (falling back to `FindFirstFileW`), sorts off the UI thread and repaints only
-  the rows on screen. Volume labels are queried only for fixed drives; empty
-  removable bays and dead network mappings keep a generic name instead of
-  blocking a probe.
+| Path | Purpose |
+| --- | --- |
+| `src/main.cpp` | Window, frame clock, layout, painting and input |
+| `src/gfx.*` | GDI+ helpers, theme and drawing primitives |
+| `src/widgets.*` | Text field and animated dropdown |
+| `src/gdfinder.*` | Geometry Dash install discovery |
+| `src/http.*` | WinHTTP requests with redirect and size rules |
+| `src/json.*` | Minimal JSON parser and writer |
+| `src/zip.*` | Archive reading, entry verification and writing |
+| `src/patch.*` | DLL byte patches and `mod.json` rewrite |
+| `src/worker.*` | Build-list fetch and download/patch/install pipeline |
+| `src/license.*` | License file writing |
+| `src/common.*` | Shared types, paths and string helpers |
+| `app.rc`, `app.manifest`, `app.ico` | Resources |
+| `build.bat`, `build_mingw.bat`, `CMakeLists.txt` | Build entry points |
+
+## Behavior notes
+
 - Downloaded archives are checked entry by entry (declared size and CRC32)
-  before any patching, and entries are capped at 256 MiB. HTTPS requests may
-  follow redirects but cannot be downgraded to HTTP, and a response body is
-  capped at 256 MiB.
-- Output: `<output folder>\absolllute.hackmega.geode`.
-- License: `%LOCALAPPDATA%\absolllute.megahack\license` (same as the Python script).
-- The output archive stores entries uncompressed, so it is larger than the
-  downloaded archive but is a fully valid zip/geode file.
+  before any patching. Entries are capped at 256 MiB.
+- HTTPS requests may follow redirects but cannot be downgraded to HTTP. A
+  response body is capped at 256 MiB.
+- Rapid clicks are treated as fresh presses, including the double-click messages
+  Windows synthesizes for fast repeated clicks.
+- A dropped folder or file is resolved once, at drop time; a file resolves to
+  its containing folder.
+- The folder browser uses `FindFirstFileExW` with `FIND_FIRST_EX_LARGE_FETCH`
+  (falling back to `FindFirstFileW`), sorts off the UI thread, and paints only
+  the rows on screen. Volume labels are queried only for fixed drives, so empty
+  removable bays and dead network mappings never block a probe.
+- The output archive stores entries uncompressed. It is larger than the
+  downloaded archive, but it is a fully valid zip/geode file.
+- Intentionally not included: auto-updater, settings, themes and a source
+  viewer.
