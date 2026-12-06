@@ -169,6 +169,20 @@ void TextTracked(Graphics& g, const std::wstring& s, Font& f, const PointF& orig
     }
 }
 
+void TextTypo(Graphics& g, const std::wstring& s, Font& f, const RectF& r, const Color& c,
+              StringAlignment align, StringAlignment line) {
+    // GenericTypographic emits the font's true glyph advances, the same ones
+    // MeasureTight reports. Drawing the editable string with it keeps a caret
+    // computed from MeasureTight exactly on the character boundary; the default
+    // format adds per-character spacing that made the caret fall behind.
+    StringFormat fmt(StringFormat::GenericTypographic());
+    fmt.SetAlignment(align);
+    fmt.SetLineAlignment(line);
+    fmt.SetFormatFlags(fmt.GetFormatFlags() | StringFormatFlagsNoWrap);
+    SolidBrush b(G(c));
+    g.DrawString(s.c_str(), (INT)s.size(), &f, r, &fmt, &b);
+}
+
 void TextGradient(Graphics& g, const std::wstring& s, Font& f, const RectF& r,
                   const Color& left, const Color& right, StringAlignment align) {
     StringFormat fmt;

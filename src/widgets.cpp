@@ -307,9 +307,9 @@ void TextField::Paint(Graphics& g, const UiContext& ctx) {
 
     const bool breadcrumb = pathMode_ && !focused_ && !text_.empty();
     if (text_.empty()) {
-        gfx::Text(g, placeholder_, *font_,
-                  RectF(inner.X, inner.Y, inner.Width, inner.Height),
-                  A(gfx::Alpha(gfx::T.textFaint, 225)), StringAlignmentNear, StringAlignmentCenter);
+        gfx::TextTypo(g, placeholder_, *font_,
+                      RectF(inner.X, inner.Y, inner.Width, inner.Height),
+                      A(gfx::Alpha(gfx::T.textFaint, 225)));
     } else if (breadcrumb) {
         // One continuous string keeps real typographic spacing. The path is
         // drawn in a single tone; the field's validity dot and underline carry
@@ -332,13 +332,13 @@ void TextField::Paint(Graphics& g, const UiContext& ctx) {
         if (!cur.empty()) parts.push_back({cur, false, curPos});
 
         std::wstring display = text_;
-        float fullW = gfx::Measure(g, text_, *font_).Width;
+        float fullW = gfx::MeasureTight(g, text_, *font_).Width;
         if (fullW > inner.Width && !parts.empty()) {
-            float ew = gfx::Measure(g, L"\u2026", *font_).Width;
+            float ew = gfx::MeasureTight(g, L"\u2026", *font_).Width;
             int start = (int)parts.size();
             float acc = ew;
             for (int i = (int)parts.size() - 1; i >= 0; --i) {
-                float w = gfx::Measure(g, parts[i].text, *font_).Width;
+                float w = gfx::MeasureTight(g, parts[i].text, *font_).Width;
                 if (acc + w > inner.Width && start < (int)parts.size()) break;
                 acc += w;
                 start = i;
@@ -355,9 +355,8 @@ void TextField::Paint(Graphics& g, const UiContext& ctx) {
         // validity is carried by the underline and beacon rather than by
         // recolouring the string.
         gfx::Color c = gfx::Lerp(gfx::T.textDim, gfx::T.text, 0.34f);
-        gfx::Text(g, display, *font_,
-                  RectF(inner.X, inner.Y, inner.Width, inner.Height),
-                  A(c), StringAlignmentNear, StringAlignmentCenter);
+        gfx::TextTypo(g, display, *font_,
+                      RectF(inner.X, inner.Y, inner.Width, inner.Height), A(c));
     } else {
         if (caret_ != anchor_) {
             size_t a = std::min(caret_, anchor_);
@@ -368,9 +367,9 @@ void TextField::Paint(Graphics& g, const UiContext& ctx) {
                       lineH - 2.0f * dpi);
             gfx::FillRound(g, sel, 2.0f * dpi, A(gfx::Alpha(gfx::T.accent, 58)));
         }
-        gfx::Text(g, text_, *font_,
-                  RectF(inner.X - scroll_, inner.Y, inner.Width + scroll_ + 4.0f, inner.Height),
-                  A(gfx::T.text), StringAlignmentNear, StringAlignmentCenter);
+        gfx::TextTypo(g, text_, *font_,
+                      RectF(inner.X - scroll_, inner.Y, inner.Width + scroll_ + 4.0f, inner.Height),
+                      A(gfx::T.text));
     }
 
     if (focused_ && std::fmod(blink_, 1.06f) < 0.56f) {
