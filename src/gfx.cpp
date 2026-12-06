@@ -169,18 +169,30 @@ void TextTracked(Graphics& g, const std::wstring& s, Font& f, const PointF& orig
     }
 }
 
-void TextTypo(Graphics& g, const std::wstring& s, Font& f, const RectF& r, const Color& c,
-              StringAlignment align, StringAlignment line) {
-    // GenericTypographic emits the font's true glyph advances, the same ones
-    // MeasureTight reports. Drawing the editable string with it keeps a caret
-    // computed from MeasureTight exactly on the character boundary; the default
-    // format adds per-character spacing that made the caret fall behind.
-    StringFormat fmt(StringFormat::GenericTypographic());
-    fmt.SetAlignment(align);
-    fmt.SetLineAlignment(line);
-    fmt.SetFormatFlags(fmt.GetFormatFlags() | StringFormatFlagsNoWrap);
-    SolidBrush b(G(c));
-    g.DrawString(s.c_str(), (INT)s.size(), &f, r, &fmt, &b);
+float MeasurePrefix(Graphics& g, const std::wstring& s, Font& f, size_t count) {
+    if (count == 0 || s.empty()) return 0.0f;
+    count = std::min(count, s.size());
+
+    // Measure with a default StringFormat, the same family used by Text(), and
+    // ask for the region covered by the first `count` characters. That region's
+    // right edge is exactly where the drawn string places the next glyph, so a
+    // caret put there sits on the boundary instead of drifting left per glyph.
+    StringFormat fmt;
+    fmt.SetAlignment(StringAlignmentNear);
+    fmt.SetLineAlignment(StringAlignmentCenter);
+    fmt.SetTrimming(StringTrimmingNone);
+    fmt.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsMeasureTrailingSpaces);
+    CharacterRange range(0, (INT)count);
+    fmt.SetMeasurableCharacterRanges(1, &range);
+
+    Region region;
+    RectF layout(0.0f, 0.0f, 100000.0f, 10000.0f);
+    Status st = g.MeasureCharacterRanges(s.c_str(), (INT)s.size(), &f, layout, &fmt,
+                                         1, &region);
+    if (st != Ok) return MeasureTight(g, s.substr(0, count), f).Width;
+    RectF b;
+    region.GetBounds(&b, &g);
+    return b.GetRight();
 }
 
 void TextGradient(Graphics& g, const std::wstring& s, Font& f, const RectF& r,

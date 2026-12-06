@@ -128,12 +128,11 @@ void Text(Gdiplus::Graphics& g, const std::wstring& s, Gdiplus::Font& f,
           Gdiplus::StringTrimming trim = Gdiplus::StringTrimmingEllipsisCharacter);
 void TextTracked(Gdiplus::Graphics& g, const std::wstring& s, Gdiplus::Font& f,
                  const Gdiplus::PointF& origin, const Color& c, float tracking);
-// Draws with the same tight metric as MeasureTight so a caret or selection
-// computed from MeasureTight lands exactly on the glyph boundary.
-void TextTypo(Gdiplus::Graphics& g, const std::wstring& s, Gdiplus::Font& f,
-              const Gdiplus::RectF& r, const Color& c,
-              Gdiplus::StringAlignment align = Gdiplus::StringAlignmentNear,
-              Gdiplus::StringAlignment line = Gdiplus::StringAlignmentCenter);
+// X of the character boundary after the first `count` glyphs, measured with the
+// same default GDI+ layout used to draw the string. A caret placed here lands
+// on the drawn glyph boundary even though the glyphs use the default spacing.
+float MeasurePrefix(Gdiplus::Graphics& g, const std::wstring& s, Gdiplus::Font& f,
+                    size_t count);
 void TextGradient(Gdiplus::Graphics& g, const std::wstring& s, Gdiplus::Font& f,
                   const Gdiplus::RectF& r, const Color& left, const Color& right,
                   Gdiplus::StringAlignment align = Gdiplus::StringAlignmentNear);
